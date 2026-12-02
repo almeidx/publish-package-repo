@@ -30,6 +30,7 @@ Needs a Linux runner.
 | `access-key-id`     | Access key that can read, write and delete objects in the bucket.                       |
 | `secret-access-key` | Secret of the access key.                                                               |
 | `gpg-private-key`   | ASCII-armoured private key, without a passphrase, to sign with. Unsigned when empty.    |
+| `fedora-releases`   | Fedora releases (`44 45`) for an RPM with none in its dist tag. See below.              |
 | `region`            | Region of the bucket. Default `auto`.                                                   |
 | `provider`          | The [rclone S3 provider](https://rclone.org/s3/) of the storage. Default `Cloudflare`.  |
 
@@ -42,6 +43,9 @@ key.asc
 arch/x86_64/        almeidx.db, almeidx.files, *.pkg.tar.zst
 fedora/45/x86_64/   repodata/, *.rpm
 ```
+
+An RPM built outside Fedora, with a release like `1`, has no Fedora release to go by. It is published to each release
+named in `fedora-releases`, and the action fails when that is empty.
 
 A repository keeps one version of each package: publishing a new one removes the previous. Packages are uploaded
 before the index that lists them, so a client never sees an index entry without its file.

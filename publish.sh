@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Adds the packages in $PACKAGES to the repositories in the bucket:
 #   arch/<arch>/                 pacman repository named $REPO_NAME
-#   fedora/<release>/<arch>/     dnf repository
+#   fedora/<release>/<arch>/     dnf repository; an RPM without a Fedora release in its dist tag goes
+#                                to each release in $FEDORA_RELEASES
 # Each repository keeps one version of a package: the one published last.
 #
 # With $GPG_PRIVATE_KEY, the packages are signed where they are, the indexes are signed, and the
@@ -30,27 +31,42 @@ export RCLONE_CONFIG_REPO_NO_CHECK_BUCKET=true
 files=($PACKAGES)
 [ "${#files[@]}" -gt 0 ] || die "No file matches: $PACKAGES"
 
-# Repository directory -> the files that go into it, one per line.
-declare -A incoming
+# Repository directory -> the files that go into it, and file -> its directories; one per line.
+declare -A incoming directories
+route() {
+  incoming[$1]+="$2"$'\n'
+  directories[$2]+="$1"$'\n'
+}
+
+# Unquoted on purpose: splits the input on whitespace.
+# shellcheck disable=SC2206
+fedora_releases=(${FEDORA_RELEASES:-})
+
 for file in "${files[@]}"; do
   case "$file" in
     *.pkg.tar.zst | *.pkg.tar.xz)
       arch="$(bsdtar -xOf "$file" .PKGINFO | sed -n 's/^arch = //p')"
       [ "$arch" != any ] || die "$file: architecture-independent packages are not supported"
-      dir="arch/$arch"
+      route "arch/$arch" "$file"
       ;;
     *.rpm)
       read -r arch release < <(rpm -qp --queryformat '%{ARCH} %{RELEASE}\n' "$file")
       [ "$arch" != noarch ] || die "$file: architecture-independent packages are not supported"
-      # A package built on Fedora 45 has a release like 1.fc45.
-      [[ "$release" =~ \.fc([0-9]+)$ ]] || die "$file: no Fedora release in '$release'"
-      dir="fedora/${BASH_REMATCH[1]}/$arch"
+      # A package built on Fedora 45 has a release like 1.fc45. One without it runs on any release.
+      if [[ "$release" =~ \.fc([0-9]+)$ ]]; then
+        route "fedora/${BASH_REMATCH[1]}/$arch" "$file"
+      else
+        [ "${#fedora_releases[@]}" -gt 0 ] ||
+          die "$file: no Fedora release in '$release'; name the releases it is for in fedora-releases"
+        for fedora in "${fedora_releases[@]}"; do
+          route "fedora/$fedora/$arch" "$file"
+        done
+      fi
       ;;
     *)
       die "$file: not a pacman or RPM package"
       ;;
   esac
-  incoming[$dir]+="$file"$'\n'
 done
 
 no_cache=(--header-upload "Cache-Control: no-cache")
@@ -74,30 +90,36 @@ sign_detached() {
 work="$(mktemp -d)"
 
 for dir in "${!incoming[@]}"; do
+  mkdir -p "$work/$dir"
+  # Exit code 3: the directory does not exist yet, on the first publish.
+  rclone sync "repo:$BUCKET/$dir" "$work/$dir" || [ $? -eq 3 ]
+done
+
+for file in "${files[@]}"; do
+  published=""
+  while read -r dir; do
+    [ ! -e "$work/$dir/${file##*/}" ] || published="$work/$dir/${file##*/}"
+  done < <(printf '%s' "${directories[$file]}")
+
+  if [ -n "$published" ]; then
+    # A rerun: clients and caches may hold the published file, so its bytes must not change.
+    echo "::notice::${file##*/} is already published; keeping the published file"
+    cp -- "$published" "$file"
+    [ ! -e "$published.sig" ] || cp -- "$published.sig" "$file.sig"
+  elif [ -z "$key" ]; then
+    :
+  elif [[ "$file" == *.rpm ]]; then
+    rpmsign --addsign --define "_gpg_name $key" "$file" > /dev/null
+  else
+    sign_detached --output "$file.sig" "$file"
+  fi
+done
+
+for dir in "${!incoming[@]}"; do
   local_dir="$work/$dir"
   remote="repo:$BUCKET/$dir"
   mapfile -t new < <(printf '%s' "${incoming[$dir]}")
   echo "Publishing to $dir: ${new[*]}"
-
-  mkdir -p "$local_dir"
-  # Exit code 3: the directory does not exist yet, on the first publish.
-  rclone sync "$remote" "$local_dir" || [ $? -eq 3 ]
-
-  for file in "${new[@]}"; do
-    published="$local_dir/${file##*/}"
-    if [ -e "$published" ]; then
-      # A rerun: clients and caches may hold the published file, so its bytes must not change.
-      echo "::notice::${file##*/} is already published; keeping the published file"
-      cp -- "$published" "$file"
-      [ ! -e "$published.sig" ] || cp -- "$published.sig" "$file.sig"
-    elif [ -z "$key" ]; then
-      :
-    elif [[ "$file" == *.rpm ]]; then
-      rpmsign --addsign --define "_gpg_name $key" "$file" > /dev/null
-    else
-      sign_detached --output "$file.sig" "$file"
-    fi
-  done
 
   if [[ "$dir" == arch/* ]]; then
     for file in "${new[@]}"; do

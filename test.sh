@@ -14,7 +14,7 @@ trap 'kill $!' EXIT
 until (exec 3<> /dev/tcp/127.0.0.1/9000) 2> /dev/null; do sleep 0.2; done
 
 export REPO_NAME=testrepo BUCKET=pkgs REGION=auto PROVIDER=Rclone
-export ENDPOINT=http://127.0.0.1:9000 ACCESS_KEY_ID=test SECRET_ACCESS_KEY=test-secret
+export ENDPOINT=http://127.0.0.1:9000 ACCESS_KEY_ID=test SECRET_ACCESS_KEY=test-secret FEDORA_RELEASES='44 45'
 
 mkdir -m 700 keygen
 gpg=(gpg --homedir keygen --batch --quiet)
@@ -35,8 +35,9 @@ make_pkg() {
   bsdtar --zstd -cf "out/demo-$1-1-x86_64.pkg.tar.zst" .PKGINFO
 }
 
+# make_rpm <name> <version> <release>
 make_rpm() {
-  printf '%s\n' 'Name: demo' "Version: $1" 'Release: 1.fc45' 'Summary: Demo' 'License: MIT' \
+  printf '%s\n' "Name: $1" "Version: $2" "Release: $3" 'Summary: Demo' 'License: MIT' \
     '%description' 'Demo' '%files' > demo.spec
   rpmbuild --quiet -bb --define "_topdir $tmp/rpmbuild" --define "_rpmdir $tmp/out" \
     --define '_rpmfilename %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' demo.spec
@@ -46,7 +47,9 @@ publish() {
   rm -rf out
   mkdir out
   make_pkg "$1"
-  make_rpm "$1"
+  make_rpm demo "$1" 1.fc45
+  # Built for no Fedora release in particular: goes to each one in FEDORA_RELEASES.
+  make_rpm anyfedora "$1" 1
   PACKAGES='out/*.pkg.tar.zst out/*.rpm' /publish.sh
 }
 
@@ -58,6 +61,7 @@ ln -s s3/pkgs check
 find check/ -type f | sort
 pkg=demo-1.0.1-1-x86_64.pkg.tar.zst
 rpm=demo-1.0.1-1.fc45.x86_64.rpm
+any_rpm=anyfedora-1.0.1-1.x86_64.rpm
 
 # pacman, requiring signatures on the index and the package: the repository offers the second
 # version, and the first package is gone.
@@ -80,19 +84,25 @@ pacman=(pacman --config pacman.conf --dbpath db --cachedir cache --gpgdir "$tmp/
 primary="$(bsdcat check/fedora/45/x86_64/repodata/*-primary.xml.*)"
 grep -q 'ver="1.0.1"' <<< "$primary"
 ! grep -q 'ver="1.0.0"' <<< "$primary"
-[ "$(echo check/fedora/45/x86_64/*.rpm)" = "check/fedora/45/x86_64/$rpm" ]
+[ "$(echo check/fedora/45/x86_64/*.rpm)" = "check/fedora/45/x86_64/$any_rpm check/fedora/45/x86_64/$rpm" ]
+[ "$(echo check/fedora/44/x86_64/*.rpm)" = "check/fedora/44/x86_64/$any_rpm" ]
 rpmkeys --dbpath "$tmp/rpmdb" --import check/key.asc
 rpmkeys --dbpath "$tmp/rpmdb" --checksig "check/fedora/45/x86_64/$rpm" | tee /dev/stderr | grep -q 'signatures OK'
 
 # The files the caller goes on to release are the signed ones.
 cmp "out/$rpm" "check/fedora/45/x86_64/$rpm"
 cmp "out/$pkg.sig" "check/arch/x86_64/$pkg.sig"
+# An RPM published to two Fedora releases is signed once.
+cmp "out/$any_rpm" "check/fedora/44/x86_64/$any_rpm"
+cmp "out/$any_rpm" "check/fedora/45/x86_64/$any_rpm"
+rpmkeys --dbpath "$tmp/rpmdb" --checksig "check/fedora/44/x86_64/$any_rpm" | grep -q 'signatures OK'
 
 # Publishing a version again keeps the published files, and hands them back.
-cp "check/fedora/45/x86_64/$rpm" "check/arch/x86_64/$pkg" "check/arch/x86_64/$pkg.sig" "$tmp/"
+cp "check/fedora/45/x86_64/$rpm" "check/fedora/44/x86_64/$any_rpm" "check/arch/x86_64/$pkg" "check/arch/x86_64/$pkg.sig" "$tmp/"
 sleep 1
 publish 1.0.1
-for file in "fedora/45/x86_64/$rpm" "arch/x86_64/$pkg" "arch/x86_64/$pkg.sig"; do
+for file in "fedora/45/x86_64/$rpm" "fedora/44/x86_64/$any_rpm" "fedora/45/x86_64/$any_rpm" \
+  "arch/x86_64/$pkg" "arch/x86_64/$pkg.sig"; do
   cmp "$tmp/${file##*/}" "check/$file"
   cmp "$tmp/${file##*/}" "out/${file##*/}"
 done

@@ -26,6 +26,10 @@ inputs:
     description: ASCII-armoured private key, without a passphrase, to sign the packages and indexes with. Unsigned when empty.
     required: false
     default: ""
+  fedora-releases:
+    description: Fedora releases, separated by whitespace, to publish an RPM to when it has none in its dist tag.
+    required: false
+    default: ""
   region:
     description: Region of the bucket.
     required: false
@@ -47,3 +51,4 @@ runs:
     REGION: ${{ inputs.region }}
     PROVIDER: ${{ inputs.provider }}
     GPG_PRIVATE_KEY: ${{ inputs.gpg-private-key }}
+    FEDORA_RELEASES: ${{ inputs.fedora-releases }}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Publishes two versions of a package to a local S3 server, then checks what pacman and the dnf
-# metadata see. Runs inside the action's image:
+# Publishes two versions of a package to a local S3 server, signed with a throwaway key, then checks
+# that pacman, rpm and gpg accept the result. Runs inside the action's image:
 #   docker build -t publish-package-repo . &&
 #     docker run --rm -v "$PWD/test.sh:/test.sh:ro" --entrypoint /test.sh publish-package-repo
 set -euo pipefail
@@ -9,12 +9,24 @@ tmp="$(mktemp -d)"
 cd "$tmp"
 
 mkdir -p s3/pkgs
-rclone serve s3 --auth-key test,test-secret --addr 127.0.0.1:9000 "$tmp/s3" &
+RCLONE_CONFIG=/notfound rclone serve s3 --auth-key test,test-secret --addr 127.0.0.1:9000 "$tmp/s3" &
 trap 'kill $!' EXIT
 until (exec 3<> /dev/tcp/127.0.0.1/9000) 2> /dev/null; do sleep 0.2; done
 
 export REPO_NAME=testrepo BUCKET=pkgs REGION=auto PROVIDER=Rclone
 export ENDPOINT=http://127.0.0.1:9000 ACCESS_KEY_ID=test SECRET_ACCESS_KEY=test-secret
+
+mkdir -m 700 keygen
+gpg=(gpg --homedir keygen --batch --quiet)
+"${gpg[@]}" --passphrase '' --quick-generate-key 'test <test@example.com>' ed25519 sign never
+GPG_PRIVATE_KEY="$("${gpg[@]}" --armor --export-secret-keys)"
+export GPG_PRIVATE_KEY
+fingerprint="$("${gpg[@]}" --list-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')"
+
+# The image has no diffutils.
+cmp() {
+  [ "$(sha256sum < "$1")" = "$(sha256sum < "$2")" ]
+}
 
 # repo-add reads only the metadata of a package.
 make_pkg() {
@@ -30,32 +42,60 @@ make_rpm() {
     --define '_rpmfilename %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' demo.spec
 }
 
-mkdir out
-for version in 1.0.0 1.0.1; do
-  rm -f out/*
-  make_pkg "$version"
-  make_rpm "$version"
+publish() {
+  rm -rf out
+  mkdir out
+  make_pkg "$1"
+  make_rpm "$1"
   PACKAGES='out/*.pkg.tar.zst out/*.rpm' /publish.sh
-done
+}
+
+publish 1.0.0
+publish 1.0.1
 
 # The server keeps the bucket in this directory.
 ln -s s3/pkgs check
 find check/ -type f | sort
+pkg=demo-1.0.1-1-x86_64.pkg.tar.zst
+rpm=demo-1.0.1-1.fc45.x86_64.rpm
 
-# pacman: the repository offers the second version, and its package passes the checksum in the index.
-printf '%s\n' '[options]' 'Architecture = x86_64' '[testrepo]' 'SigLevel = Optional TrustAll' \
+# pacman, requiring signatures on the index and the package: the repository offers the second
+# version, and the first package is gone.
+printf '%s\n' '[options]' 'Architecture = x86_64' '[testrepo]' 'SigLevel = Required' \
   "Server = file://$tmp/check/arch/\$arch" > pacman.conf
 mkdir db cache
-pacman=(pacman --config pacman.conf --dbpath db --cachedir cache --noconfirm)
+pacman_key=(pacman-key --config pacman.conf --gpgdir "$tmp/keyring")
+"${pacman_key[@]}" --init
+"${pacman_key[@]}" --add check/key.asc
+"${pacman_key[@]}" --lsign-key "$fingerprint"
+pacman=(pacman --config pacman.conf --dbpath db --cachedir cache --gpgdir "$tmp/keyring" --noconfirm)
 "${pacman[@]}" -Sy
 [ "$("${pacman[@]}" -Si demo | sed -n 's/^Version *: //p')" = 1.0.1-1 ]
 "${pacman[@]}" -Sw demo
-[ "$(echo check/arch/x86_64/*.pkg.tar.zst)" = check/arch/x86_64/demo-1.0.1-1-x86_64.pkg.tar.zst ]
+[ "$(echo check/arch/x86_64/*.pkg.tar.zst)" = "check/arch/x86_64/$pkg" ]
 
-# dnf: the metadata lists only the second version, and the first package is gone.
+# dnf: the metadata is signed and lists only the second version, whose package is signed; the first
+# package is gone.
+"${gpg[@]}" --verify check/fedora/45/x86_64/repodata/repomd.xml.asc check/fedora/45/x86_64/repodata/repomd.xml
 primary="$(bsdcat check/fedora/45/x86_64/repodata/*-primary.xml.*)"
 grep -q 'ver="1.0.1"' <<< "$primary"
 ! grep -q 'ver="1.0.0"' <<< "$primary"
-[ "$(echo check/fedora/45/x86_64/*.rpm)" = check/fedora/45/x86_64/demo-1.0.1-1.fc45.x86_64.rpm ]
+[ "$(echo check/fedora/45/x86_64/*.rpm)" = "check/fedora/45/x86_64/$rpm" ]
+rpmkeys --dbpath "$tmp/rpmdb" --import check/key.asc
+rpmkeys --dbpath "$tmp/rpmdb" --checksig "check/fedora/45/x86_64/$rpm" | tee /dev/stderr | grep -q 'signatures OK'
+
+# The files the caller goes on to release are the signed ones.
+cmp "out/$rpm" "check/fedora/45/x86_64/$rpm"
+cmp "out/$pkg.sig" "check/arch/x86_64/$pkg.sig"
+
+# Publishing a version again keeps the published files, and hands them back.
+cp "check/fedora/45/x86_64/$rpm" "check/arch/x86_64/$pkg" "check/arch/x86_64/$pkg.sig" "$tmp/"
+sleep 1
+publish 1.0.1
+for file in "fedora/45/x86_64/$rpm" "arch/x86_64/$pkg" "arch/x86_64/$pkg.sig"; do
+  cmp "$tmp/${file##*/}" "check/$file"
+  cmp "$tmp/${file##*/}" "out/${file##*/}"
+done
+"${pacman[@]}" -Sy
 
 echo "All checks passed"

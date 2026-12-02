@@ -3,6 +3,9 @@
 #   arch/<arch>/                 pacman repository named $REPO_NAME
 #   fedora/<release>/<arch>/     dnf repository
 # Each repository keeps one version of a package: the one published last.
+#
+# With $GPG_PRIVATE_KEY, the packages are signed where they are, the indexes are signed, and the
+# public key goes to key.asc at the top of the bucket.
 set -euo pipefail
 shopt -s nullglob
 
@@ -50,8 +53,25 @@ for file in "${files[@]}"; do
   incoming[$dir]+="$file"$'\n'
 done
 
-work="$(mktemp -d)"
 no_cache=(--header-upload "Cache-Control: no-cache")
+
+key=""
+repo_add_sign=()
+if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
+  GNUPGHOME="$(mktemp -d)"
+  export GNUPGHOME
+  gpg --batch --quiet --import <<< "$GPG_PRIVATE_KEY"
+  key="$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')"
+  [ -n "$key" ] || die "gpg-private-key holds no secret key"
+  repo_add_sign=(--sign --key "$key")
+  gpg --batch --armor --export "$key" | rclone rcat "repo:$BUCKET/key.asc" "${no_cache[@]}"
+fi
+
+sign_detached() {
+  gpg --batch --yes --local-user "$key" --detach-sign "$@"
+}
+
+work="$(mktemp -d)"
 
 for dir in "${!incoming[@]}"; do
   local_dir="$work/$dir"
@@ -63,11 +83,30 @@ for dir in "${!incoming[@]}"; do
   # Exit code 3: the directory does not exist yet, on the first publish.
   rclone sync "$remote" "$local_dir" || [ $? -eq 3 ]
 
+  for file in "${new[@]}"; do
+    published="$local_dir/${file##*/}"
+    if [ -e "$published" ]; then
+      # A rerun: clients and caches may hold the published file, so its bytes must not change.
+      echo "::notice::${file##*/} is already published; keeping the published file"
+      cp -- "$published" "$file"
+      [ ! -e "$published.sig" ] || cp -- "$published.sig" "$file.sig"
+    elif [ -z "$key" ]; then
+      :
+    elif [[ "$file" == *.rpm ]]; then
+      rpmsign --addsign --define "_gpg_name $key" "$file" > /dev/null
+    else
+      sign_detached --output "$file.sig" "$file"
+    fi
+  done
+
   if [[ "$dir" == arch/* ]]; then
-    cp -- "${new[@]}" "$local_dir/"
+    for file in "${new[@]}"; do
+      cp -- "$file" "$local_dir/"
+      [ ! -e "$file.sig" ] || cp -- "$file.sig" "$local_dir/"
+    done
     # --remove deletes the package file an entry replaces.
-    (cd "$local_dir" && repo-add --quiet --remove "$REPO_NAME.db.tar.gz" "${new[@]##*/}")
-    rm -f "$local_dir"/*.old
+    (cd "$local_dir" && repo-add --quiet --remove "${repo_add_sign[@]}" "$REPO_NAME.db.tar.gz" "${new[@]##*/}")
+    rm -f "$local_dir"/*.old "$local_dir"/*.old.sig
     index=("/$REPO_NAME.db*" "/$REPO_NAME.files*")
     last="/$REPO_NAME.db*"
   else
@@ -81,6 +120,7 @@ for dir in "${!incoming[@]}"; do
       cp -- "$file" "$local_dir/"
     done
     createrepo_c --quiet "$local_dir"
+    [ -z "$key" ] || sign_detached --armor --output "$local_dir/repodata/repomd.xml.asc" "$local_dir/repodata/repomd.xml"
     index=("/repodata/**")
     last="/repodata/repomd.xml"
   fi

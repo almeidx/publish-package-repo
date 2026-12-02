@@ -22,6 +22,10 @@ inputs:
   secret-access-key:
     description: Secret of the access key.
     required: true
+  gpg-private-key:
+    description: ASCII-armoured private key, without a passphrase, to sign the packages and indexes with. Unsigned when empty.
+    required: false
+    default: ""
   region:
     description: Region of the bucket.
     required: false
@@ -42,3 +46,4 @@ runs:
     SECRET_ACCESS_KEY: ${{ inputs.secret-access-key }}
     REGION: ${{ inputs.region }}
     PROVIDER: ${{ inputs.provider }}
+    GPG_PRIVATE_KEY: ${{ inputs.gpg-private-key }}

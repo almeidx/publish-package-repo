@@ -1,0 +1,44 @@
+name: Publish package repo
+description: Add pacman and RPM packages to a pacman and dnf repository in an S3-compatible bucket.
+branding:
+  icon: package
+  color: blue
+inputs:
+  repo-name:
+    description: Name of the repository, as users write it in pacman.conf.
+    required: true
+  packages:
+    description: Package files to publish (.pkg.tar.zst, .pkg.tar.xz, .rpm), as globs separated by whitespace.
+    required: true
+  bucket:
+    description: Bucket the repository lives in.
+    required: true
+  endpoint:
+    description: URL of the S3 API. For R2, https://<account id>.r2.cloudflarestorage.com.
+    required: true
+  access-key-id:
+    description: Access key that can read, write and delete objects in the bucket.
+    required: true
+  secret-access-key:
+    description: Secret of the access key.
+    required: true
+  region:
+    description: Region of the bucket.
+    required: false
+    default: auto
+  provider:
+    description: The rclone S3 provider that matches the storage, such as Cloudflare, AWS or Minio.
+    required: false
+    default: Cloudflare
+runs:
+  using: docker
+  image: Dockerfile
+  env:
+    REPO_NAME: ${{ inputs.repo-name }}
+    PACKAGES: ${{ inputs.packages }}
+    BUCKET: ${{ inputs.bucket }}
+    ENDPOINT: ${{ inputs.endpoint }}
+    ACCESS_KEY_ID: ${{ inputs.access-key-id }}
+    SECRET_ACCESS_KEY: ${{ inputs.secret-access-key }}
+    REGION: ${{ inputs.region }}
+    PROVIDER: ${{ inputs.provider }}

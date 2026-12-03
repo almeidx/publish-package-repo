@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Publishes two versions of a package to a local S3 server, signed with a throwaway key, then checks
-# that pacman, rpm and gpg accept the result. Runs inside the action's image:
+# Publishes versions of a package to a local S3 server, signed with a throwaway key, then checks
+# that pacman, rpm and gpg accept the result, and that a run waits for the lock. Runs inside the action's image:
 #   docker build -t publish-package-repo . &&
 #     docker run --rm -v "$PWD/test.sh:/test.sh:ro" --entrypoint /test.sh publish-package-repo
 set -euo pipefail
@@ -10,7 +10,8 @@ cd "$tmp"
 
 mkdir -p s3/pkgs
 RCLONE_CONFIG=/notfound rclone serve s3 --auth-key test,test-secret --addr 127.0.0.1:9000 "$tmp/s3" &
-trap 'kill $!' EXIT
+server=$!
+trap 'kill $server' EXIT
 until (exec 3<> /dev/tcp/127.0.0.1/9000) 2> /dev/null; do sleep 0.2; done
 
 export REPO_NAME=testrepo BUCKET=pkgs REGION=auto PROVIDER=Rclone
@@ -107,5 +108,30 @@ for file in "fedora/45/x86_64/$rpm" "fedora/44/x86_64/$any_rpm" "fedora/45/x86_6
   cmp "$tmp/${file##*/}" "out/${file##*/}"
 done
 "${pacman[@]}" -Sy
+
+# The server does not notice files put into its directory, so the lock goes through it.
+s3() {
+  RCLONE_CONFIG=/notfound rclone --s3-provider Rclone --s3-endpoint "$ENDPOINT" --s3-access-key-id "$ACCESS_KEY_ID" \
+    --s3-secret-access-key "$SECRET_ACCESS_KEY" "$@"
+}
+
+# A run waits while another holds the lock, and removes its own.
+[ ! -e check/lock ]
+echo 'another run' | s3 rcat :s3:pkgs/lock
+publish 1.0.2 &
+sleep 4
+[ ! -e check/arch/x86_64/demo-1.0.2-1-x86_64.pkg.tar.zst ]
+s3 deletefile :s3:pkgs/lock
+wait $!
+[ -e check/arch/x86_64/demo-1.0.2-1-x86_64.pkg.tar.zst ]
+[ ! -e check/lock ]
+
+# It takes over a lock that a run left behind.
+echo 'a run that failed' > stale
+touch -d '1 hour ago' stale
+s3 copyto stale :s3:pkgs/lock
+publish 1.0.3
+[ -e check/arch/x86_64/demo-1.0.3-1-x86_64.pkg.tar.zst ]
+[ ! -e check/lock ]
 
 echo "All checks passed"

@@ -40,12 +40,18 @@ Each package goes to the directory for its architecture and, for an RPM, the Fed
 
 ```
 key.asc
+lock                while a run publishes
 arch/x86_64/        almeidx.db, almeidx.files, *.pkg.tar.zst
 fedora/45/x86_64/   repodata/, *.rpm
 ```
 
 An RPM built outside Fedora, with a release like `1`, has no Fedora release to go by. It is published to each release
 named in `fedora-releases`, and the action fails when that is empty.
+
+Runs take turns, including runs in different GitHub repositories that publish to one bucket: a run holds the `lock`
+object in the bucket while it publishes, and the others wait for it. A lock that a failed run left behind is taken
+over after ten minutes. This needs storage that supports conditional writes (`If-None-Match`, `If-Match`), as R2 and
+S3 do.
 
 A repository keeps one version of each package: publishing a new one removes the previous. Packages are uploaded
 before the index that lists them, so a client never sees an index entry without its file.
@@ -92,8 +98,6 @@ gpgkey=https://pkgs.example.com/key.asc
 ## Limits
 
 - Architecture-independent packages (`any`, `noarch`) are not supported.
-- Two runs publishing to the same directory at once can lose one of the packages from the index. Give the publishing
-  job a `concurrency` group; runs in different repositories are not serialized by it.
 - Every run downloads the directories it publishes to, so it suits repositories of a few packages.
 
 ## Development

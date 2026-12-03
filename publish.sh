@@ -87,6 +87,44 @@ sign_detached() {
   gpg --batch --yes --local-user "$key" --detach-sign "$@"
 }
 
+# Runs in other repositories publish to the same bucket, and two rebuilding an index at once would
+# lose a package from it. So a run holds the lock object while it publishes. Both writes below are
+# conditional on what the object was when it was looked at: of two runs, one succeeds.
+lock="repo:$BUCKET/lock"
+lock_id="${GITHUB_REPOSITORY:-local} run ${GITHUB_RUN_ID:-0}, $(date -u '+%F %T') UTC, $RANDOM$RANDOM"
+
+write_lock() {
+  rclone rcat "$lock" --retries 1 --low-level-retries 1 --header-upload "$1" <<< "$lock_id" 2> /dev/null
+}
+
+acquire_lock() {
+  local deadline=$((SECONDS + 900)) day time md5
+  while :; do
+    day=""
+    read -r _ day time _ < <(rclone lsl --use-server-modtime "$lock" 2> /dev/null) || true
+    if [ -z "$day" ]; then
+      ! write_lock "If-None-Match: *" || return 0
+    elif [ $(($(date +%s) - $(date -d "$day $time" +%s))) -gt 600 ]; then
+      # Far longer than a publish takes: the run that made it failed before it could remove it.
+      md5="$(rclone md5sum "$lock" | cut -d ' ' -f 1)"
+      echo "::warning::Taking over the lock left behind by $(rclone cat "$lock")"
+      ! write_lock "If-Match: \"$md5\"" || return 0
+    else
+      echo "Waiting for $(rclone cat "$lock")"
+    fi
+    [ "$SECONDS" -lt "$deadline" ] || die "Another run still holds $lock"
+    sleep 5
+  done
+}
+
+release_lock() {
+  # Not when another run took the lock over.
+  [ "$(rclone cat "$lock" 2> /dev/null)" != "$lock_id" ] || rclone deletefile "$lock"
+}
+
+acquire_lock
+trap release_lock EXIT
+
 work="$(mktemp -d)"
 
 for dir in "${!incoming[@]}"; do

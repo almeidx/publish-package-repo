@@ -2,8 +2,7 @@
 # Adds the packages in $PACKAGES to the repositories in the bucket:
 #   arch/<arch>/                 pacman repository named $REPO_NAME
 #   fedora/<release>/<arch>/     dnf repository for the RPMs with that Fedora release in their dist tag
-#   rpm/<arch>/                  dnf repository for the other RPMs, which run on any distribution;
-#                                with $FEDORA_RELEASES they go to each of those Fedora releases instead
+#   rpm/<arch>/                  dnf repository for the other RPMs, which run on any distribution
 #   apt/                         apt repository, suite stable, component main
 # Each repository keeps one version of a package: the one published last.
 #
@@ -40,10 +39,6 @@ route() {
   directories[$2]+="$1"$'\n'
 }
 
-# Unquoted on purpose: splits the input on whitespace.
-# shellcheck disable=SC2206
-fedora_releases=(${FEDORA_RELEASES:-})
-
 for file in "${files[@]}"; do
   case "$file" in
     *.pkg.tar.zst | *.pkg.tar.xz)
@@ -57,10 +52,6 @@ for file in "${files[@]}"; do
       # A package built on Fedora 45 has a release like 1.fc45.
       if [[ "$release" =~ \.fc([0-9]+)$ ]]; then
         route "fedora/${BASH_REMATCH[1]}/$arch" "$file"
-      elif [ "${#fedora_releases[@]}" -gt 0 ]; then
-        for fedora in "${fedora_releases[@]}"; do
-          route "fedora/$fedora/$arch" "$file"
-        done
       else
         route "rpm/$arch" "$file"
       fi

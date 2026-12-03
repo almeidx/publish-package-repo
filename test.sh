@@ -135,17 +135,6 @@ for file in "${kept[@]}"; do
 done
 "${pacman[@]}" -Sy
 
-# With FEDORA_RELEASES, an RPM for any distribution goes to those Fedora releases, signed once.
-rm -rf out
-mkdir out
-make_rpm anyfedora 1.0.0 1
-FEDORA_RELEASES='44 45' PACKAGES='out/*.rpm' /publish.sh
-for fedora in 44 45; do
-  cmp out/anyfedora-1.0.0-1.x86_64.rpm "check/fedora/$fedora/x86_64/anyfedora-1.0.0-1.x86_64.rpm"
-done
-[ ! -e check/rpm/x86_64/anyfedora-1.0.0-1.x86_64.rpm ]
-[ -e "check/fedora/45/x86_64/$rpm" ]
-
 # The server does not notice files put into its directory, so the lock goes through it.
 s3() {
   RCLONE_CONFIG=/notfound rclone --s3-provider Rclone --s3-endpoint "$ENDPOINT" --s3-access-key-id "$ACCESS_KEY_ID" \

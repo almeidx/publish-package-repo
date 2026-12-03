@@ -31,7 +31,6 @@ Needs a Linux runner.
 | `access-key-id`     | Access key that can read, write and delete objects in the bucket.                       |
 | `secret-access-key` | Secret of the access key.                                                               |
 | `gpg-private-key`   | ASCII-armoured private key, without a passphrase, to sign with. Unsigned when empty.    |
-| `fedora-releases`   | Fedora releases (`44 45`) to publish an RPM without one in its dist tag to. See below.  |
 | `region`            | Region of the bucket. Default `auto`.                                                   |
 | `provider`          | The [rclone S3 provider](https://rclone.org/s3/) of the storage. Default `Cloudflare`.  |
 
@@ -49,8 +48,7 @@ apt/                pool/*.deb, dists/stable/
 ```
 
 An RPM with a Fedora release in its dist tag (`1.fc45`) goes to that release's repository. Any other RPM, such as one
-holding a static binary, goes to `rpm/`, which every distribution with dnf can use. With `fedora-releases`, it goes to
-those Fedora releases instead: for an application built outside Fedora that is meant for it.
+holding a static binary, goes to `rpm/`, which every distribution with dnf can use.
 
 Debian packages of every architecture share one apt repository, with the suite `stable` and the component `main`.
 
@@ -103,9 +101,12 @@ baseurl=https://pkgs.example.com/fedora/$releasever/$basearch
 gpgcheck=1
 repo_gpgcheck=1
 gpgkey=https://pkgs.example.com/key.asc
+# A new Fedora release has no packages until they are built on it.
+skip_if_unavailable=1
 ```
 
-For the packages in `rpm/`, the `baseurl` is `https://pkgs.example.com/rpm/$basearch`.
+For the packages in `rpm/`, the `baseurl` is `https://pkgs.example.com/rpm/$basearch`, and `skip_if_unavailable` is
+not needed.
 
 ```sh
 # Debian, Ubuntu

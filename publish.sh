@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Adds the packages in $PACKAGES to the repositories in the bucket:
 #   arch/<arch>/                 pacman repository named $REPO_NAME
-#   fedora/<release>/<arch>/     dnf repository; an RPM without a Fedora release in its dist tag goes
-#                                to each release in $FEDORA_RELEASES
+#   fedora/<release>/<arch>/     dnf repository for the RPMs with that Fedora release in their dist tag
+#   rpm/<arch>/                  dnf repository for the other RPMs, which run on any distribution;
+#                                with $FEDORA_RELEASES they go to each of those Fedora releases instead
+#   apt/                         apt repository, suite stable, component main
 # Each repository keeps one version of a package: the one published last.
 #
 # With $GPG_PRIVATE_KEY, the packages are signed where they are, the indexes are signed, and the
@@ -52,19 +54,24 @@ for file in "${files[@]}"; do
     *.rpm)
       read -r arch release < <(rpm -qp --queryformat '%{ARCH} %{RELEASE}\n' "$file")
       [ "$arch" != noarch ] || die "$file: architecture-independent packages are not supported"
-      # A package built on Fedora 45 has a release like 1.fc45. One without it runs on any release.
+      # A package built on Fedora 45 has a release like 1.fc45.
       if [[ "$release" =~ \.fc([0-9]+)$ ]]; then
         route "fedora/${BASH_REMATCH[1]}/$arch" "$file"
-      else
-        [ "${#fedora_releases[@]}" -gt 0 ] ||
-          die "$file: no Fedora release in '$release'; name the releases it is for in fedora-releases"
+      elif [ "${#fedora_releases[@]}" -gt 0 ]; then
         for fedora in "${fedora_releases[@]}"; do
           route "fedora/$fedora/$arch" "$file"
         done
+      else
+        route "rpm/$arch" "$file"
       fi
       ;;
+    *.deb)
+      [ "$(dpkg-deb --field "$file" Architecture)" != all ] ||
+        die "$file: architecture-independent packages are not supported"
+      route apt "$file"
+      ;;
     *)
-      die "$file: not a pacman or RPM package"
+      die "$file: not a pacman, RPM or Debian package"
       ;;
   esac
 done
@@ -83,8 +90,8 @@ if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
   gpg --batch --armor --export "$key" | rclone rcat "repo:$BUCKET/key.asc" "${no_cache[@]}"
 fi
 
-sign_detached() {
-  gpg --batch --yes --local-user "$key" --detach-sign "$@"
+sign() {
+  gpg --batch --yes --local-user "$key" "$@"
 }
 
 # Runs in other repositories publish to the same bucket, and two rebuilding an index at once would
@@ -127,6 +134,15 @@ trap release_lock EXIT
 
 work="$(mktemp -d)"
 
+# Where a repository keeps a package file.
+stored() {
+  if [ "$1" = apt ]; then
+    echo "$work/apt/pool/${2##*/}"
+  else
+    echo "$work/$1/${2##*/}"
+  fi
+}
+
 for dir in "${!incoming[@]}"; do
   mkdir -p "$work/$dir"
   # Exit code 3: the directory does not exist yet, on the first publish.
@@ -136,7 +152,7 @@ done
 for file in "${files[@]}"; do
   published=""
   while read -r dir; do
-    [ ! -e "$work/$dir/${file##*/}" ] || published="$work/$dir/${file##*/}"
+    [ ! -e "$(stored "$dir" "$file")" ] || published="$(stored "$dir" "$file")"
   done < <(printf '%s' "${directories[$file]}")
 
   if [ -n "$published" ]; then
@@ -144,12 +160,13 @@ for file in "${files[@]}"; do
     echo "::notice::${file##*/} is already published; keeping the published file"
     cp -- "$published" "$file"
     [ ! -e "$published.sig" ] || cp -- "$published.sig" "$file.sig"
-  elif [ -z "$key" ]; then
+  elif [ -z "$key" ] || [[ "$file" == *.deb ]]; then
+    # apt checks a package against the signed index, not a signature of its own.
     :
   elif [[ "$file" == *.rpm ]]; then
     rpmsign --addsign --define "_gpg_name $key" "$file" > /dev/null
   else
-    sign_detached --output "$file.sig" "$file"
+    sign --detach-sign --output "$file.sig" "$file"
   fi
 done
 
@@ -169,6 +186,52 @@ for dir in "${!incoming[@]}"; do
     rm -f "$local_dir"/*.old "$local_dir"/*.old.sig
     index=("/$REPO_NAME.db*" "/$REPO_NAME.files*")
     last="/$REPO_NAME.db*"
+  elif [ "$dir" = apt ]; then
+    suite="$local_dir/dists/stable"
+    mkdir -p "$local_dir/pool" "$suite"
+    for file in "${new[@]}"; do
+      id="$(dpkg-deb --showformat '${Package} ${Architecture}' --show "$file")"
+      for old in "$local_dir"/pool/*.deb; do
+        if [ "$(dpkg-deb --showformat '${Package} ${Architecture}' --show "$old")" = "$id" ]; then
+          rm -- "$old"
+        fi
+      done
+      cp -- "$file" "$local_dir/pool/"
+    done
+
+    # A client that read the previous Release may still ask for the indexes it names.
+    wanted="$(awk 'NF == 3 { print $1 }' "$suite/Release" 2> /dev/null || true)"
+    rm -f "$suite"/Release* "$suite/InRelease" "$suite"/main/binary-*/Packages*
+    mapfile -t debian_archs < <(
+      for deb in "$local_dir"/pool/*.deb; do dpkg-deb --field "$deb" Architecture; done | sort -u
+    )
+    for arch in "${debian_archs[@]}"; do
+      binary="$suite/main/binary-$arch"
+      mkdir -p "$binary/by-hash/SHA256"
+      (cd "$local_dir" && dpkg-scanpackages --arch "$arch" pool /dev/null 2> /dev/null) > "$binary/Packages"
+      gzip --best --no-name --keep "$binary/Packages"
+      for index_file in "$binary/Packages" "$binary/Packages.gz"; do
+        cp "$index_file" "$binary/by-hash/SHA256/$(sha256sum < "$index_file" | cut -d ' ' -f 1)"
+      done
+    done
+    {
+      printf '%s\n' "Origin: $REPO_NAME" "Label: $REPO_NAME" 'Suite: stable' 'Codename: stable' \
+        "Architectures: ${debian_archs[*]}" 'Components: main' \
+        "Date: $(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S UTC')" 'Acquire-By-Hash: yes' 'SHA256:'
+      (cd "$suite" && for index_file in main/binary-*/Packages*; do
+        echo " $(sha256sum < "$index_file" | cut -d ' ' -f 1) $(stat --format %s "$index_file") $index_file"
+      done)
+    } > "$suite/Release"
+    wanted+=$'\n'"$(awk 'NF == 3 { print $1 }' "$suite/Release")"
+    for hashed in "$suite"/main/binary-*/by-hash/SHA256/*; do
+      grep -qxF "${hashed##*/}" <<< "$wanted" || rm -- "$hashed"
+    done
+    if [ -n "$key" ]; then
+      sign --clearsign --output "$suite/InRelease" "$suite/Release"
+      sign --detach-sign --armor --output "$suite/Release.gpg" "$suite/Release"
+    fi
+    index=("/dists/stable/Release*" "/dists/stable/InRelease" "/dists/stable/main/binary-*/Packages*")
+    last="/dists/stable/${key:+In}Release"
   else
     for file in "${new[@]}"; do
       name="$(rpm -qp --queryformat '%{NAME}' "$file")"
@@ -180,7 +243,7 @@ for dir in "${!incoming[@]}"; do
       cp -- "$file" "$local_dir/"
     done
     createrepo_c --quiet "$local_dir"
-    [ -z "$key" ] || sign_detached --armor --output "$local_dir/repodata/repomd.xml.asc" "$local_dir/repodata/repomd.xml"
+    [ -z "$key" ] || sign --detach-sign --armor --output "$local_dir/repodata/repomd.xml.asc" "$local_dir/repodata/repomd.xml"
     index=("/repodata/**")
     last="/repodata/repomd.xml"
   fi

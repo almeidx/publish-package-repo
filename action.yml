@@ -1,5 +1,5 @@
 name: Publish package repo
-description: Add pacman and RPM packages to a pacman and dnf repository in an S3-compatible bucket.
+description: Add pacman, RPM and Debian packages to pacman, dnf and apt repositories in an S3-compatible bucket.
 branding:
   icon: package
   color: blue
@@ -8,7 +8,7 @@ inputs:
     description: Name of the repository, as users write it in pacman.conf.
     required: true
   packages:
-    description: Package files to publish (.pkg.tar.zst, .pkg.tar.xz, .rpm), as globs separated by whitespace.
+    description: Package files to publish (.pkg.tar.zst, .pkg.tar.xz, .rpm, .deb), as globs separated by whitespace.
     required: true
   bucket:
     description: Bucket the repository lives in.
@@ -27,7 +27,7 @@ inputs:
     required: false
     default: ""
   fedora-releases:
-    description: Fedora releases, separated by whitespace, to publish an RPM to when it has none in its dist tag.
+    description: Fedora releases, separated by whitespace, to publish an RPM without one in its dist tag to, instead of rpm/.
     required: false
     default: ""
   region:

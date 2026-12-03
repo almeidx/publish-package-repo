@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Publishes versions of a package to a local S3 server, signed with a throwaway key, then checks
-# that pacman, rpm and gpg accept the result, and that a run waits for the lock. Runs inside the action's image:
-#   docker build -t publish-package-repo . &&
-#     docker run --rm -v "$PWD/test.sh:/test.sh:ro" --entrypoint /test.sh publish-package-repo
+# Publishes versions of some packages to a local S3 server, signed with a throwaway key, then checks
+# that pacman, rpm and gpg accept the result, and that a run waits for the lock. Runs inside the
+# action's image, see test-clients.sh. With a directory as argument, leaves the bucket there.
 set -euo pipefail
 
 tmp="$(mktemp -d)"
@@ -15,7 +14,7 @@ trap 'kill $server' EXIT
 until (exec 3<> /dev/tcp/127.0.0.1/9000) 2> /dev/null; do sleep 0.2; done
 
 export REPO_NAME=testrepo BUCKET=pkgs REGION=auto PROVIDER=Rclone
-export ENDPOINT=http://127.0.0.1:9000 ACCESS_KEY_ID=test SECRET_ACCESS_KEY=test-secret FEDORA_RELEASES='44 45'
+export ENDPOINT=http://127.0.0.1:9000 ACCESS_KEY_ID=test SECRET_ACCESS_KEY=test-secret
 
 mkdir -m 700 keygen
 gpg=(gpg --homedir keygen --batch --quiet)
@@ -36,12 +35,28 @@ make_pkg() {
   bsdtar --zstd -cf "out/demo-$1-1-x86_64.pkg.tar.zst" .PKGINFO
 }
 
-# make_rpm <name> <version> <release>
+# make_rpm <name> <version> <release>: /usr/bin/<name> prints the version. In the format and with
+# the compression every rpm reads.
 make_rpm() {
   printf '%s\n' "Name: $1" "Version: $2" "Release: $3" 'Summary: Demo' 'License: MIT' \
-    '%description' 'Demo' '%files' > demo.spec
+    '%description' 'Demo' \
+    '%install' 'mkdir -p %{buildroot}/usr/bin' \
+    "printf '#!/bin/sh\necho %{version}\n' > %{buildroot}/usr/bin/%{name}" 'chmod 755 %{buildroot}/usr/bin/%{name}' \
+    '%files' '/usr/bin/%{name}' > demo.spec
   rpmbuild --quiet -bb --define "_topdir $tmp/rpmbuild" --define "_rpmdir $tmp/out" \
-    --define '_rpmfilename %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' demo.spec
+    --define '_rpmfilename %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' \
+    --define '_rpmformat 4' --define '_binary_payload w6.gzdio' demo.spec
+}
+
+# make_deb <version> <architecture>: /usr/bin/tool prints the version.
+make_deb() {
+  rm -rf deb
+  mkdir -p deb/DEBIAN deb/usr/bin
+  printf '%s\n' 'Package: tool' "Version: $1" "Architecture: $2" 'Maintainer: test <test@example.com>' \
+    'Description: Demo' > deb/DEBIAN/control
+  printf '#!/bin/sh\necho %s\n' "$1" > deb/usr/bin/tool
+  chmod 755 deb/usr/bin/tool
+  dpkg-deb --build --root-owner-group -Zgzip deb "out/tool_$1_$2.deb" > /dev/null
 }
 
 publish() {
@@ -49,9 +64,10 @@ publish() {
   mkdir out
   make_pkg "$1"
   make_rpm demo "$1" 1.fc45
-  # Built for no Fedora release in particular: goes to each one in FEDORA_RELEASES.
-  make_rpm anyfedora "$1" 1
-  PACKAGES='out/*.pkg.tar.zst out/*.rpm' /publish.sh
+  make_rpm tool "$1" 1
+  make_deb "$1" amd64
+  make_deb "$1" arm64
+  PACKAGES='out/*.pkg.tar.zst out/*.rpm out/*.deb' /publish.sh
 }
 
 publish 1.0.0
@@ -62,7 +78,7 @@ ln -s s3/pkgs check
 find check/ -type f | sort
 pkg=demo-1.0.1-1-x86_64.pkg.tar.zst
 rpm=demo-1.0.1-1.fc45.x86_64.rpm
-any_rpm=anyfedora-1.0.1-1.x86_64.rpm
+tool_rpm=tool-1.0.1-1.x86_64.rpm
 
 # pacman, requiring signatures on the index and the package: the repository offers the second
 # version, and the first package is gone.
@@ -80,34 +96,55 @@ pacman=(pacman --config pacman.conf --dbpath db --cachedir cache --gpgdir "$tmp/
 [ "$(echo check/arch/x86_64/*.pkg.tar.zst)" = "check/arch/x86_64/$pkg" ]
 
 # dnf: the metadata is signed and lists only the second version, whose package is signed; the first
-# package is gone.
-"${gpg[@]}" --verify check/fedora/45/x86_64/repodata/repomd.xml.asc check/fedora/45/x86_64/repodata/repomd.xml
-primary="$(bsdcat check/fedora/45/x86_64/repodata/*-primary.xml.*)"
-grep -q 'ver="1.0.1"' <<< "$primary"
-! grep -q 'ver="1.0.0"' <<< "$primary"
-[ "$(echo check/fedora/45/x86_64/*.rpm)" = "check/fedora/45/x86_64/$any_rpm check/fedora/45/x86_64/$rpm" ]
-[ "$(echo check/fedora/44/x86_64/*.rpm)" = "check/fedora/44/x86_64/$any_rpm" ]
+# package is gone. An RPM for a Fedora release and one for any distribution go to their own repository.
 rpmkeys --dbpath "$tmp/rpmdb" --import check/key.asc
-rpmkeys --dbpath "$tmp/rpmdb" --checksig "check/fedora/45/x86_64/$rpm" | tee /dev/stderr | grep -q 'signatures OK'
-
-# The files the caller goes on to release are the signed ones.
-cmp "out/$rpm" "check/fedora/45/x86_64/$rpm"
+for published in "fedora/45/x86_64/$rpm" "rpm/x86_64/$tool_rpm"; do
+  dir="check/${published%/*}"
+  "${gpg[@]}" --verify "$dir/repodata/repomd.xml.asc" "$dir/repodata/repomd.xml"
+  primary="$(bsdcat "$dir"/repodata/*-primary.xml.*)"
+  grep -q 'ver="1.0.1"' <<< "$primary"
+  ! grep -q 'ver="1.0.0"' <<< "$primary"
+  [ "$(echo "$dir"/*.rpm)" = "check/$published" ]
+  rpmkeys --dbpath "$tmp/rpmdb" --checksig "check/$published" | tee /dev/stderr | grep -q 'signatures OK'
+  # The file the caller goes on to release is the signed one.
+  cmp "out/${published##*/}" "check/$published"
+done
 cmp "out/$pkg.sig" "check/arch/x86_64/$pkg.sig"
-# An RPM published to two Fedora releases is signed once.
-cmp "out/$any_rpm" "check/fedora/44/x86_64/$any_rpm"
-cmp "out/$any_rpm" "check/fedora/45/x86_64/$any_rpm"
-rpmkeys --dbpath "$tmp/rpmdb" --checksig "check/fedora/44/x86_64/$any_rpm" | grep -q 'signatures OK'
+
+# apt: the signed Release names the index of each architecture, which lists only the second version.
+# test-clients.sh has apt check the hashes.
+"${gpg[@]}" --verify check/apt/dists/stable/InRelease
+"${gpg[@]}" --verify check/apt/dists/stable/Release.gpg check/apt/dists/stable/Release
+[ "$(echo check/apt/pool/*)" = 'check/apt/pool/tool_1.0.1_amd64.deb check/apt/pool/tool_1.0.1_arm64.deb' ]
+for arch in amd64 arm64; do
+  packages="check/apt/dists/stable/main/binary-$arch/Packages"
+  grep -q " $(sha256sum < "$packages" | cut -d ' ' -f 1) .* main/binary-$arch/Packages$" check/apt/dists/stable/Release
+  [ "$(grep -c '^Package: ' "$packages")" = 1 ]
+  grep -qx "Filename: pool/tool_1.0.1_$arch.deb" "$packages"
+done
 
 # Publishing a version again keeps the published files, and hands them back.
-cp "check/fedora/45/x86_64/$rpm" "check/fedora/44/x86_64/$any_rpm" "check/arch/x86_64/$pkg" "check/arch/x86_64/$pkg.sig" "$tmp/"
+kept=("fedora/45/x86_64/$rpm" "rpm/x86_64/$tool_rpm" "arch/x86_64/$pkg" "arch/x86_64/$pkg.sig" apt/pool/tool_1.0.1_amd64.deb)
+mkdir kept
+for file in "${kept[@]}"; do cp "check/$file" kept/; done
 sleep 1
 publish 1.0.1
-for file in "fedora/45/x86_64/$rpm" "fedora/44/x86_64/$any_rpm" "fedora/45/x86_64/$any_rpm" \
-  "arch/x86_64/$pkg" "arch/x86_64/$pkg.sig"; do
-  cmp "$tmp/${file##*/}" "check/$file"
-  cmp "$tmp/${file##*/}" "out/${file##*/}"
+for file in "${kept[@]}"; do
+  cmp "kept/${file##*/}" "check/$file"
+  cmp "kept/${file##*/}" "out/${file##*/}"
 done
 "${pacman[@]}" -Sy
+
+# With FEDORA_RELEASES, an RPM for any distribution goes to those Fedora releases, signed once.
+rm -rf out
+mkdir out
+make_rpm anyfedora 1.0.0 1
+FEDORA_RELEASES='44 45' PACKAGES='out/*.rpm' /publish.sh
+for fedora in 44 45; do
+  cmp out/anyfedora-1.0.0-1.x86_64.rpm "check/fedora/$fedora/x86_64/anyfedora-1.0.0-1.x86_64.rpm"
+done
+[ ! -e check/rpm/x86_64/anyfedora-1.0.0-1.x86_64.rpm ]
+[ -e "check/fedora/45/x86_64/$rpm" ]
 
 # The server does not notice files put into its directory, so the lock goes through it.
 s3() {
@@ -133,5 +170,13 @@ s3 copyto stale :s3:pkgs/lock
 publish 1.0.3
 [ -e check/arch/x86_64/demo-1.0.3-1-x86_64.pkg.tar.zst ]
 [ ! -e check/lock ]
+
+# The indexes of the previous Release stay for the clients that read it; older ones go.
+[ "$(find check/apt/dists/stable/main/binary-amd64/by-hash -type f | wc -l)" = 4 ]
+
+if [ $# -gt 0 ]; then
+  cp -r s3/pkgs/. "$1/"
+  chmod -R a+rX "$1"
+fi
 
 echo "All checks passed"
